@@ -1,202 +1,55 @@
-# ad-click-ctr-prediction
+# Predicting and calibrating ad click probabilities
 
-> **Предсказание вероятности клика (CTR) на рекламный баннер с калибровкой модели**
+[English notebook](Sprint_12_proj.ipynb) · [Russian original](Sprint_12_proj.ru.ipynb) · [Impression data](https://code.s3.yandex.net/datasets/ds_s16_ad_click_dataset.csv)
 
-Проект реализует полный ML-пайплайн для задачи бинарной классификации: предсказание вероятности клика пользователя по рекламному объявлению (Click-Through Rate). Особый акцент сделан на **калибровке предсказанных вероятностей** — ключевом требовании для корректной работы рекламного аукциона.
+Advandex uses predicted click-through rates to bid for banner impressions. Overestimating the probability of a click can make a bid too expensive. Underestimating it can cost the platform an auction. If a model assigns a probability of 0.20 to a set of impressions, how often do users actually click?
 
----
+## Test results
 
-## Содержание
+**Logistic regression ranked clicks best.** It reached 0.399 average precision. The calibrated linear SVM matched its Brier score of 0.125, but its average precision fell from 0.398 to 0.382.
 
-- [Бизнес-контекст](#бизнес-контекст)
-- [Данные](#данные)
-- [Методология](#методология)
-- [Результаты](#результаты)
-- [Установка и запуск](#установка-и-запуск)
-- [Артефакты модели](#артефакты-модели)
-- [Стек технологий](#стек-технологий)
+| Model | Average precision ↑ | Brier score ↓ | Expected calibration error ↓ | Maximum calibration error ↓ |
+| --- | ---: | ---: | ---: | ---: |
+| Stratified random baseline | 0.171 | 0.282 | — | — |
+| Logistic regression | **0.399** | **0.125** | **0.009** | **0.067** |
+| LinearSVC with a sigmoid applied to the scores | 0.398 | 0.215 | 0.296 | 0.332 |
+| LinearSVC with isotonic calibration | 0.382 | **0.125** | 0.011 | 0.267 |
 
----
+The notebook calls average precision “PR-AUC” and computes it with `average_precision_score`. Calibration errors compare predicted probabilities with observed click rates in ten equal-width bins. The calibrated SVM still has a large error in its worst bin. The saved model demonstrates the calibration procedure, while logistic regression provides a useful benchmark for both ranking and probability estimates.
 
-## Бизнес-контекст
+## How the experiment works
 
-Рекламная платформа **Advandex** участвует в аукционах за показ баннеров. Ставка на аукционе напрямую зависит от предсказанного CTR: если модель завышает вероятность клика — платформа переплачивает; если занижает — проигрывает аукционы и теряет доход.
+1. Each row represents a banner impression. About 17% have `click = 1`. The notebook reserves a stratified 20% test set.
+2. The pipeline scales numerical features, one-hot encodes small categories and uses cross-fitted target encoding for high-cardinality fields. Feature selection combines Phi K correlation, variance checks and recursive feature elimination.
+3. Five stratified folds guide the search for logistic regression and LinearSVC parameters. A separate nonlinear SVC experiment uses a quarter of the training set.
+4. For calibration, the notebook refits the selected SVM pipeline on 75% of the training rows, freezes it with `FrozenEstimator` and fits an isotonic calibrator on the remaining 25%. The two SVM rows therefore differ in training sample size as well as calibration.
 
-**Цель:** построить модель, у которой предсказанная вероятность 20% означает, что клик произойдёт ровно в 20 случаях из 100 — то есть модель должна быть не только точной, но и **хорошо откалиброванной**.
+## Run the notebook
 
----
+The notebook downloads the CSV from the link above and writes three Joblib files in the working directory. Run it in a copy if you want to keep the supplied files unchanged.
 
-## Данные
-
-Датасет `ds_s16_ad_click_dataset.csv` — аналитическая витрина событий показа рекламных баннеров.
-
-| Группа признаков | Примеры | Тип |
-|---|---|---|
-| Идентификаторы и время | `id`, `hour` | int |
-| Рекламная площадка | `site_id`, `site_domain`, `site_category` | object |
-| Рекламируемое приложение | `app_id`, `app_domain`, `app_category` | object |
-| Устройство пользователя | `device_id`, `device_ip`, `device_model`, `device_type`, `device_conn_type` | object / int |
-| Параметры баннера и аукциона | `banner_pos`, `C1`, `C14`–`C21` | int |
-| ML-признаки | `ml_feature_1`–`ml_feature_10` | int / object |
-| **Целевая переменная** | **`click`** (0 / 1) | int |
-
-**Дисбаланс классов:** ~83% — нет клика, ~17% — клик (соотношение 4.8:1).
-
-> Данные анонимизированы: категориальные значения представлены в виде хэшей (`50e219e0`, `3e814130` и т.п.).
-
----
-
-## Методология
-
-### 1. EDA и предобработка
-- Анализ распределений, выбросов, корреляций (метрика **phi_k** для смешанных типов данных)
-- Удаление признаков без предсказательной силы (`id`) и высококардинальных с переобучением (`device_id`, `device_ip`)
-- Пайплайн предобработки через `sklearn.pipeline.Pipeline` + `ColumnTransformer`:
-  - Числовые: `SimpleImputer(median)` → `StandardScaler`
-  - Бинарные: `SimpleImputer(most_frequent)`
-  - Категориальные с кардинальностью ≤ 10: `OneHotEncoder`
-  - Категориальные с кардинальностью > 10: `TargetEncoder(cv=5, smooth=30)`
-
-### 2. Отбор признаков
-- Фильтрационный метод: phi_k корреляция с таргетом → удаление признаков с нулевой связью
-- `VarianceThreshold` для выявления константных/квазиконстантных признаков
-- Метод-обёртка: `RFE` с `LogisticRegression` (отбор топ-20 признаков)
-- Удаление одного признака из каждой высококоррелированной пары (14 пар, порог phi_k > 0.9)
-
-**Итоговый набор:** 19 признаков из исходных 33.
-
-### 3. Обучение моделей
-| Модель | Описание |
-|---|---|
-| `DummyClassifier` | Базовый уровень (stratified) |
-| `LogisticRegression` | Линейная вероятностная модель |
-| `LinearSVC` | Линейный SVM (без вероятностей) |
-| `SVC(rbf/poly)` | Нелинейный SVM (тест, отклонён) |
-
-Кросс-валидация: `StratifiedKFold(n_splits=5)`, метрика оптимизации: `average_precision` (PR-AUC).
-
-### 4. Подбор гиперпараметров
-`GridSearchCV` для `LogisticRegression` и `LinearSVC`:
-- LR: `C ∈ {0.1, 1.0}`, `penalty ∈ {l1, l2}`, `class_weight ∈ {balanced, None}`
-- SVC: `C ∈ {0.001, 0.01, 0.1, 1}`, `class_weight ∈ {None, balanced}`, `dual ∈ {auto, False}`
-
-### 5. Калибровка
-- Проверка калибровки через `calibration_curve` (до калибровки LinearSVC систематически завышает вероятности)
-- Калибровка: `CalibratedClassifierCV(method='isotonic', cv='prefit')` на **отдельной** калибровочной выборке (25% от train)
-- Метрики калибровки: **Brier Score**, **ECE** (Expected Calibration Error), **MCE** (Maximum Calibration Error)
-
----
-
-## Результаты
-
-### Сравнение моделей
-
-| Модель | PR-AUC (test) | Brier Score | ECE | MCE |
-|---|---|---|---|---|
-| DummyClassifier | 0.171 | 0.282 | 0.282 | 0.282 |
-| LogisticRegression (best) | 0.399 | 0.125 | 0.009 | 0.067 |
-| LinearSVC (до калибровки) | 0.398 | 0.215 | 0.296 | 0.332 |
-| **LinearSVC (после калибровки)** | **0.382** | **0.125** | **0.011** | **0.267** |
-
-### Топ-5 важных признаков
-
-| Ранг | Признак | Тип кодирования |
-|---|---|---|
-| 1 | `app_id` | Target Encoding |
-| 2 | `site_id` | Target Encoding |
-| 3 | `device_model` | Target Encoding |
-| 4 | `ml_feature_9` | Числовой |
-| 5 | `ml_feature_10` | Числовой |
-
-**Вывод:** финальная откалиброванная модель (LinearSVC + isotonic) превосходит базовый уровень в **2.3 раза** по PR-AUC и имеет Brier Score, сопоставимый с LogisticRegression. Предсказанные вероятности достаточно достоверны для использования в рекламном аукционе.
-
----
-
-## Установка и запуск
-
-### 1. Клонирование репозитория
+The [original environment](requirements.txt) used Python 3.10. For a fresh Python 3.12 environment, use these versions to keep the same scikit-learn release. Run these commands from the repository root.
 
 ```bash
-git clone https://github.com/<your-username>/ad-click-ctr-prediction.git
-cd ad-click-ctr-prediction
+python -m pip install numpy==1.26.4 pandas==2.3.2 scipy==1.14.1 scikit-learn==1.6.1 joblib==1.5.3
+python -m pip install matplotlib==3.9.4 seaborn==0.13.2 phik==0.12.5 jupyterlab
+python -m jupyter lab Sprint_12_proj.ipynb
 ```
 
-### 2. Создание виртуального окружения
+Sections 8–10 compare the classifiers and their calibration curves. Section 12 reloads the saved model and checks average precision. The committed notebook has no cached cell outputs.
 
-```bash
-python -m venv .venv
-source .venv/bin/activate        # Linux / macOS
-# .venv\Scripts\activate         # Windows
-```
+## Use the saved model
 
-### 3. Установка зависимостей
-
-```bash
-pip install -r requirements.txt
-```
-
-### 4. Запуск тетрадки
-
-```bash
-jupyter notebook "Sprint_12_proj.ipynb"
-```
-
-Выполните ячейки последовательно от начала до конца. Разделы 1–10 содержат полный ML-пайплайн.
-
----
-
-## Артефакты модели
-
-| Файл | Содержимое |
-|---|---|
-| `preprocessor.joblib` | Обученный `ColumnTransformer` с пайплайнами предобработки |
-| `calibrated_model.joblib` | `CalibratedClassifierCV` (LinearSVC + isotonic regression) |
-| `feature_info.joblib` | Словарь с группами признаков, стратегиями кодирования и списком удалённых признаков |
-
-### Пример инференса в продакшене
+`calibrated_model.joblib` contains the fitted pipeline and calibrator. Pass a DataFrame of raw features to the model once. `preprocessor.joblib` and `feature_info.joblib` are separate references for the transformations and input columns.
 
 ```python
 import joblib
 import pandas as pd
 
-# Загрузка артефактов
-model = joblib.load("artifacts/calibrated_model.joblib")
-feature_info = joblib.load("artifacts/feature_info.joblib")
-
-# Новые данные (DataFrame с теми же столбцами, что в обучающей выборке)
-X_new = pd.DataFrame([{
-    "hour": 14102100,
-    "site_id": "1fbe01fe",
-    "app_id": "ecad2386",
-    "device_model": "8a4875bd",
-    "device_conn_type": 0,
-    # ... остальные признаки
-}])
-
-# Предсказание откалиброванной вероятности клика
-ctr_proba = model.predict_proba(X_new)[:, 1]
-print(f"Предсказанный CTR: {ctr_proba[0]:.4f}")
+url = "https://code.s3.yandex.net/datasets/ds_s16_ad_click_dataset.csv"
+rows = pd.read_csv(url, nrows=5).drop(columns=["id", "click"])
+model = joblib.load("calibrated_model.joblib")
+print(model.predict_proba(rows)[:, 1])
 ```
 
----
-
-## Стек технологий
-
-| Категория | Библиотеки |
-|---|---|
-| Данные и анализ | `pandas`, `numpy`|
-| Визуализация | `matplotlib`, `seaborn` |
-| Корреляции | `phik` |
-| ML-пайплайн | `scikit-learn` (Pipeline, ColumnTransformer, GridSearchCV) |
-| Предобработка | `StandardScaler`, `OneHotEncoder`, `TargetEncoder`, `SimpleImputer` |
-| Отбор признаков | `VarianceThreshold`, `RFE` |
-| Модели | `LogisticRegression`, `LinearSVC`, `SVC`, `DummyClassifier` |
-| Калибровка | `CalibratedClassifierCV`, `calibration_curve` |
-| Метрики | `average_precision_score`, `brier_score_loss` + кастомные ECE/MCE |
-| Сериализация | `joblib` |
-
----
-
-## Лицензия
-
-MIT License. Данные анонимизированы и предоставлены в учебных целях.
+Load only trusted Joblib files. The saved estimator uses scikit-learn 1.6.1.
