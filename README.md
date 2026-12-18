@@ -1,6 +1,6 @@
 # Predicting and calibrating ad click probabilities
 
-[English notebook](Sprint_12_proj.ipynb) · [Russian original](Sprint_12_proj.ru.ipynb) · [Impression data](https://code.s3.yandex.net/datasets/ds_s16_ad_click_dataset.csv)
+[English notebook](Sprint_12_proj.ipynb) · [Original Russian notebook](Sprint_12_proj.ru.ipynb) · [Russian README](README.ru.md) · [Impression data](https://code.s3.yandex.net/datasets/ds_s16_ad_click_dataset.csv)
 
 Advandex uses predicted click-through rates to bid for banner impressions. Overestimating the probability of a click can make a bid too expensive. Underestimating it can cost the platform an auction. If a model assigns a probability of 0.20 to a set of impressions, how often do users actually click?
 
@@ -53,3 +53,7 @@ print(model.predict_proba(rows)[:, 1])
 ```
 
 Load only trusted Joblib files. The saved estimator uses scikit-learn 1.6.1.
+
+## License
+
+MIT License. The anonymized data were provided for educational use.
